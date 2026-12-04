@@ -1,5 +1,6 @@
 import Foundation
 import Logging
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOFoundationCompat
 import NIOHTTP1
@@ -826,6 +827,13 @@ public final class Consul: Sendable {
         let connectionKeepAlive: ConnectionKeepAlive?
         let eventLoopGroup: EventLoopGroup
         let logger: Logger
+        private let connects = NIOLockedValueBox(Connects())
+
+        private struct Connects {
+            var closed = false
+            var inFlight = 0
+            var drained: EventLoopPromise<Void>?
+        }
 
         init(
             _ serverHost: String,
@@ -849,6 +857,15 @@ public final class Consul: Sendable {
             body requestBody: ByteBuffer?,
             handler: some ConsulResponseHandler
         ) {
+            let accepted = connects.withLockedValue { state in
+                guard !state.closed else { return false }
+                state.inFlight += 1
+                return true
+            }
+            guard accepted else {
+                handler.fail(ConsulError.error("Consul is shut down"))
+                return
+            }
             ClientBootstrap(group: eventLoopGroup)
                 .connectionKeepAlive(connectionKeepAlive)
                 .channelInitializer { channel in
@@ -863,13 +880,32 @@ public final class Consul: Sendable {
                     }
                 }
                 .connect(host: serverHost, port: serverPort)
-                .whenFailure { error in
-                    let message = """
-                        Failed to connect to consul API @ \
-                        \(self.serverHost):\(self.serverPort): \(error.localizedDescription)
-                        """
-                    handler.fail(ConsulError.failedToConnect(message))
+                .whenComplete { result in
+                    if case let .failure(error) = result {
+                        let message = """
+                            Failed to connect to consul API @ \
+                            \(self.serverHost):\(self.serverPort): \(error.localizedDescription)
+                            """
+                        handler.fail(ConsulError.failedToConnect(message))
+                    }
+                    let drained = self.connects.withLockedValue { state in
+                        state.inFlight -= 1
+                        return state.inFlight == 0 ? state.drained.take() : nil
+                    }
+                    drained?.succeed()
                 }
+        }
+
+        // NIO resolves the host on a dispatch thread that posts back to the loop, so the group must outlive every connect.
+        func close() -> EventLoopFuture<Void>? {
+            connects.withLockedValue { state in
+                state.closed = true
+                guard state.inFlight > 0 else { return nil }
+                if state.drained == nil {
+                    state.drained = eventLoopGroup.next().makePromise()
+                }
+                return state.drained?.futureResult
+            }
         }
 
         func makePromise<T>(of type: T.Type = T.self, file: StaticString = #fileID, line: UInt = #line) -> EventLoopPromise<T> {
@@ -1025,12 +1061,14 @@ public final class Consul: Sendable {
     }
 
     public func syncShutdown() throws {
+        try impl.close()?.wait()
         try impl.eventLoopGroup.syncShutdownGracefully()
     }
 
     /// For async callers: `syncShutdown()` parks its thread until a dispatch worker signals the end,
     /// which can deadlock a cooperative pool whose threads all wait like that.
     public func shutdown() async throws {
+        try await impl.close()?.get()
         try await impl.eventLoopGroup.shutdownGracefully()
     }
 }
