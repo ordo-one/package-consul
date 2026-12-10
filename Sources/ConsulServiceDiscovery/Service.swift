@@ -205,6 +205,75 @@ public struct NodeService: Hashable, Decodable, Sendable {
     }
 }
 
+/// A check from the health endpoint; a node's own checks have an empty `serviceID`.
+public struct HealthCheck: Hashable, Codable, Sendable {
+    public let node: String
+    public let checkID: String
+    public let name: String
+    public let status: Status
+    public let serviceID: String
+    public let serviceName: String
+
+    public init(node: String, checkID: String = "", name: String = "", status: Status, serviceID: String = "", serviceName: String = "") {
+        self.node = node
+        self.checkID = checkID
+        self.name = name
+        self.status = status
+        self.serviceID = serviceID
+        self.serviceName = serviceName
+    }
+
+    public enum CodingKeys: String, CodingKey {
+        case node = "Node"
+        case checkID = "CheckID"
+        case name = "Name"
+        case status = "Status"
+        case serviceID = "ServiceID"
+        case serviceName = "ServiceName"
+    }
+}
+
+/// The services registered on one node of the catalog.
+public struct NodeServices: Hashable, Sendable {
+    /// A service as the catalog lists it under its node.
+    public struct Service: Hashable, Codable, Sendable {
+        public let id: String
+        public let name: String
+        /// Empty when the service uses its node's address.
+        public let address: String
+        /// Nil when the service was registered without a port.
+        public let port: Int?
+        public let tags: [String]?
+        public let meta: [String: String]?
+
+        public init(id: String, name: String, address: String = "", port: Int? = nil, tags: [String]? = nil, meta: [String: String]? = nil) {
+            self.id = id
+            self.name = name
+            self.address = address
+            self.port = port
+            self.tags = tags
+            self.meta = meta
+        }
+
+        public enum CodingKeys: String, CodingKey {
+            case id = "ID"
+            case name = "Service"
+            case address = "Address"
+            case port = "Port"
+            case tags = "Tags"
+            case meta = "Meta"
+        }
+    }
+
+    public let node: Consul.Node
+    public let services: [Service]
+
+    public init(node: Consul.Node, services: [Service]) {
+        self.node = node
+        self.services = services
+    }
+}
+
 public struct Peering: Hashable, Decodable, Sendable {
     public let id: String
     public let name: String

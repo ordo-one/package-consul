@@ -75,6 +75,54 @@ final class ConsulTests: XCTestCase {
         try consul.syncShutdown()
     }
 
+    func testHealthStateAndNodeServices() throws {
+        let consul = Consul()
+
+        let serviceName = "test_service"
+        let processInfo = ProcessInfo.processInfo
+        let serviceID = "\(processInfo.hostName)-\(processInfo.processIdentifier)-\(serviceName)-\(#line)"
+
+        let check = Check(deregisterCriticalServiceAfter: "1m", name: "\(serviceName)-health-check", status: .passing, ttl: "30s")
+        let service = Service(checks: [check], id: serviceID, meta: ["key": "value"], name: serviceName, port: 12_345)
+        try consul.agent.registerService(service).wait()
+        let portlessID = "\(serviceID)-portless"
+        try consul.agent.registerService(Service(id: portlessID, name: "\(serviceName)-portless")).wait()
+
+        let nodeName = try consul.agent.`self`().wait().config.nodeName
+
+        do {
+            let (index, checks) = try consul.health.state().wait()
+            let check = checks.first { $0.serviceID == serviceID }
+            XCTAssertEqual(check?.status, .passing)
+            XCTAssertEqual(check?.node, nodeName)
+            XCTAssertEqual(check?.serviceName, serviceName)
+
+            let (_, critical) = try consul.health.state(.critical, poll: Consul.Poll(index: index, wait: "1s")).wait()
+            XCTAssertFalse(critical.contains { $0.serviceID == serviceID })
+        }
+
+        do {
+            let (_, nodeServices) = try consul.catalog.nodeServices(node: nodeName).wait()
+            XCTAssertEqual(nodeServices?.node.name, nodeName)
+            let registered = nodeServices?.services.first { $0.id == serviceID }
+            XCTAssertEqual(registered?.name, serviceName)
+            XCTAssertEqual(registered?.port, 12_345)
+            XCTAssertEqual(registered?.meta?["key"], "value")
+            let portless = nodeServices?.services.first { $0.id == portlessID }
+            XCTAssertNotNil(portless)
+            XCTAssertNil(portless?.port)
+        }
+
+        do {
+            let (_, nodeServices) = try consul.catalog.nodeServices(node: "no-such-node-\(#line)").wait()
+            XCTAssertNil(nodeServices)
+        }
+
+        try consul.agent.deregisterServiceID(serviceID).wait()
+        try consul.agent.deregisterServiceID(portlessID).wait()
+        try consul.syncShutdown()
+    }
+
     func testHealthCheckError() async throws {
         // Try to update health status for service which has not been registered.
         let consul = Consul()

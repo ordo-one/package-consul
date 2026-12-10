@@ -311,6 +311,34 @@ public final class Consul: Sendable {
             }
             return promise.futureResult
         }
+
+        /// Returns the services registered on a node, or `nil` for a node the catalog does not know.
+        /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/catalog#list-services-for-node
+        public func nodeServices(
+            node: String,
+            inDatacenter datacenter: String? = nil,
+            poll: Poll? = nil
+        ) -> EventLoopFuture<(Int, NodeServices?)> {
+            struct Reply: Decodable, Sendable {
+                let node: Node?
+                let services: [NodeServices.Service]?
+
+                enum CodingKeys: String, CodingKey {
+                    case node = "Node"
+                    case services = "Services"
+                }
+            }
+
+            let promise = impl.makePromise(of: (Int, Reply).self)
+            if let requestURI = Consul.requestURI("/v1/catalog/node-services/\(node)", datacenter, poll) {
+                impl.request(method: .GET, uri: requestURI, body: nil, handler: IndexedResponseHandler(promise))
+            } else {
+                promise.fail(ConsulError.error("Can not build Consul API request string"))
+            }
+            return promise.futureResult.map { index, reply in
+                (index, reply.node.map { NodeServices(node: $0, services: reply.services ?? []) })
+            }
+        }
     }
 
     public struct KeyValueEndpoint: Sendable {
@@ -789,6 +817,12 @@ public final class Consul: Sendable {
         public let address: String
         public let datacenter: String
 
+        public init(name: String, address: String, datacenter: String) {
+            self.name = name
+            self.address = address
+            self.datacenter = datacenter
+        }
+
         public var description: String {
             name
         }
@@ -801,6 +835,7 @@ public final class Consul: Sendable {
 
     public let agent: AgentEndpoint
     public let catalog: CatalogEndpoint
+    public let health: HealthEndpoint
     public let kv: KeyValueEndpoint
     public let peering: PeeringEndpoint
     public let session: SessionEndpoint
@@ -943,7 +978,7 @@ public final class Consul: Sendable {
         }
     }
 
-    private struct IndexedResponseHandler<T: Decodable & Sendable>: ConsulResponseHandler, Sendable {
+    struct IndexedResponseHandler<T: Decodable & Sendable>: ConsulResponseHandler, Sendable {
         private let promise: EventLoopPromise<(Int, T)>
 
         init(_ promise: EventLoopPromise<(Int, T)>) {
@@ -992,6 +1027,7 @@ public final class Consul: Sendable {
         impl = Impl(host, port, connectionKeepAlive, logLevel, eventLoopGroup)
         agent = AgentEndpoint(impl)
         catalog = CatalogEndpoint(impl)
+        health = HealthEndpoint(impl)
         kv = KeyValueEndpoint(impl)
         peering = PeeringEndpoint(impl)
         session = SessionEndpoint(impl)
