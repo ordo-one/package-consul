@@ -238,43 +238,28 @@ public final class Consul: Sendable {
         /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/catalog#list-services
         ///
         public func services(inDatacenter datacenter: String? = nil) -> EventLoopFuture<[String]> {
-            struct ResponseHandler: ConsulResponseHandler {
-                private let promise: EventLoopPromise<[String]>
+            indexedServices(datacenter, nil).map { $0.1 }
+        }
 
-                init(_ promise: EventLoopPromise<[String]>) {
-                    self.promise = promise
-                }
+        /// Blocking query on the services registered in a given datacenter.
+        /// - Parameters
+        ///    - datacenter: Specifies the datacenter to query. This will default to the datacenter of the agent being queried.
+        ///    - poll: Blocking query parameters; start with the index of a previous result, or 0.
+        /// - Returns: EventLoopFuture<(Int, [String])> to deliver result where first element of tuple is value of "X-Consul-Index" from HTTP header
+        /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/catalog#list-services
+        ///
+        public func services(inDatacenter datacenter: String? = nil, poll: Poll) -> EventLoopFuture<(Int, [String])> {
+            indexedServices(datacenter, poll)
+        }
 
-                func processResponse(_ buffer: ByteBuffer, withIndex _: Int?) {
-                    do {
-                        try buffer.withUnsafeReadableBytes { bytes in
-                            let dict = try JSONDecoder().decode([String: [String]].self, from: Data(bytes))
-                            promise.succeed(Array(dict.keys))
-                        }
-                    } catch {
-                        promise.fail(error)
-                    }
-                }
-
-                func fail(_ error: Error) {
-                    promise.fail(error)
-                }
-            }
-
-            var components = URLComponents()
-            components.path = "/v1/catalog/services"
-
-            if let datacenter, !datacenter.isEmpty {
-                components.queryItems = [URLQueryItem(name: "dc", value: datacenter)]
-            }
-
-            if let requestURI = components.string {
-                let promise = impl.makePromise(of: [String].self)
-                impl.request(method: .GET, uri: requestURI, body: nil, handler: ResponseHandler(promise))
-                return promise.futureResult
+        private func indexedServices(_ datacenter: String?, _ poll: Poll?) -> EventLoopFuture<(Int, [String])> {
+            let promise = impl.makePromise(of: (Int, [String: [String]]).self)
+            if let requestURI = Consul.requestURI("/v1/catalog/services", datacenter, poll) {
+                impl.request(method: .GET, uri: requestURI, body: nil, handler: IndexedResponseHandler(promise))
             } else {
-                return impl.makeFailedFuture(ConsulError.error("Can not build Consul API request string"))
+                promise.fail(ConsulError.error("Can not build Consul API request string"))
             }
+            return promise.futureResult.map { index, services in (index, Array(services.keys)) }
         }
 
         /// Returns the list of all known datacenters sorted by estimated median round trip time from the server to the servers in that datacenter.
@@ -1153,5 +1138,26 @@ private final class HTTPHandler: @unchecked Sendable, ChannelInboundHandler {
             responseBody = nil
         }
         context.close(promise: nil)
+    }
+}
+
+extension Consul {
+    static func requestURI(_ path: String, _ datacenter: String?, _ poll: Poll?) -> String? {
+        var queryItems: [URLQueryItem] = []
+        if let datacenter, !datacenter.isEmpty {
+            queryItems.append(URLQueryItem(name: "dc", value: datacenter))
+        }
+        if let poll {
+            queryItems.append(URLQueryItem(name: "index", value: "\(poll.index)"))
+            if let wait = poll.wait {
+                queryItems.append(URLQueryItem(name: "wait", value: wait))
+            }
+        }
+        var components = URLComponents()
+        components.path = path
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+        return components.string
     }
 }
