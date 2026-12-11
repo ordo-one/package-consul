@@ -56,10 +56,10 @@ final class ConsulTests: XCTestCase {
         do {
             let (index, services) = try consul.catalog.services(poll: Consul.Poll(index: 0)).wait()
             XCTAssertTrue(services.contains(serviceName))
-            let start = Date()
+            let start = ContinuousClock.now
             let (nextIndex, _) = try consul.catalog.services(poll: Consul.Poll(index: index, wait: "1s")).wait()
             // Parallel tests share the agent and may change the catalog, which ends the wait early with a new index.
-            XCTAssertTrue(nextIndex != index || Date().timeIntervalSince(start) > 0.5)
+            XCTAssertTrue(nextIndex != index || ContinuousClock.now - start > .milliseconds(500))
         }
 
         do {
