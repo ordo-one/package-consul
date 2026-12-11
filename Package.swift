@@ -6,8 +6,8 @@ import PackageDescription
 let package = Package(
     name: "package-consul",
     platforms: [
-        .macOS(.v13),
-        .iOS(.v16),
+        .macOS(.v15),
+        .iOS(.v18),
     ],
     products: [
         .library(
@@ -24,7 +24,6 @@ let package = Package(
         .target(
             name: "ConsulServiceDiscovery",
             dependencies: [
-                .product(name: "NIOConcurrencyHelpers", package: "swift-nio"),
                 .product(name: "NIOFoundationCompat", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
                 .product(name: "NIOPosix", package: "swift-nio"),

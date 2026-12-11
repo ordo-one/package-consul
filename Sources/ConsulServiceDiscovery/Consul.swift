@@ -1,10 +1,10 @@
 import Foundation
 import Logging
-import NIOConcurrencyHelpers
 import NIOCore
 import NIOFoundationCompat
 import NIOHTTP1
 import NIOPosix
+import Synchronization
 
 #if canImport(Darwin)
 import Darwin
@@ -827,10 +827,10 @@ public final class Consul: Sendable {
         let connectionKeepAlive: ConnectionKeepAlive?
         let eventLoopGroup: EventLoopGroup
         let logger: Logger
-        private let connects = NIOLockedValueBox(Connects())
+        private let pendingConnects = Mutex(PendingConnects())
 
-        private struct Connects {
-            var closed = false
+        private struct PendingConnects {
+            var isClosed = false
             var inFlight = 0
             var drained: EventLoopPromise<Void>?
         }
@@ -857,8 +857,8 @@ public final class Consul: Sendable {
             body requestBody: ByteBuffer?,
             handler: some ConsulResponseHandler
         ) {
-            let accepted = connects.withLockedValue { state in
-                guard !state.closed else { return false }
+            let accepted = pendingConnects.withLock { state in
+                guard !state.isClosed else { return false }
                 state.inFlight += 1
                 return true
             }
@@ -888,7 +888,7 @@ public final class Consul: Sendable {
                             """
                         handler.fail(ConsulError.failedToConnect(message))
                     }
-                    let drained = self.connects.withLockedValue { state in
+                    let drained = self.pendingConnects.withLock { state in
                         state.inFlight -= 1
                         return state.inFlight == 0 ? state.drained.take() : nil
                     }
@@ -897,9 +897,10 @@ public final class Consul: Sendable {
         }
 
         // NIO resolves the host on a dispatch thread that posts back to the loop, so the group must outlive every connect.
-        func close() -> EventLoopFuture<Void>? {
-            connects.withLockedValue { state in
-                state.closed = true
+        // ponytail: a lookup outliving the connect timeout (NIO cannot cancel getaddrinfo) can still post to a dead loop.
+        func stopAcceptingRequests() -> EventLoopFuture<Void>? {
+            pendingConnects.withLock { state in
+                state.isClosed = true
                 guard state.inFlight > 0 else { return nil }
                 if state.drained == nil {
                     state.drained = eventLoopGroup.next().makePromise()
@@ -1061,14 +1062,14 @@ public final class Consul: Sendable {
     }
 
     public func syncShutdown() throws {
-        try impl.close()?.wait()
+        try impl.stopAcceptingRequests()?.wait()
         try impl.eventLoopGroup.syncShutdownGracefully()
     }
 
     /// For async callers: `syncShutdown()` parks its thread until a dispatch worker signals the end,
     /// which can deadlock a cooperative pool whose threads all wait like that.
     public func shutdown() async throws {
-        try await impl.close()?.get()
+        try await impl.stopAcceptingRequests()?.get()
         try await impl.eventLoopGroup.shutdownGracefully()
     }
 }
