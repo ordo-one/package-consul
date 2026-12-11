@@ -284,32 +284,42 @@ public final class Consul: Sendable {
             withService serviceName: String,
             poll: Poll? = nil
         ) -> EventLoopFuture<(Int, [NodeService])> {
-            var queryItems: [URLQueryItem] = []
-
-            if let datacenter, !datacenter.isEmpty {
-                queryItems.append(URLQueryItem(name: "dc", value: datacenter))
-            }
-
-            if let poll {
-                queryItems.append(URLQueryItem(name: "index", value: "\(poll.index)"))
-                if let wait = poll.wait {
-                    queryItems.append(URLQueryItem(name: "wait", value: wait))
-                }
-            }
-
-            var components = URLComponents()
-            components.path = "/v1/catalog/service/\(serviceName)"
-            if !queryItems.isEmpty {
-                components.queryItems = queryItems
-            }
-
             let promise = impl.makePromise(of: (Int, [NodeService]).self)
-            if let requestURI = components.string {
+            if let requestURI = Consul.requestURI("/v1/catalog/service/\(serviceName)", datacenter, poll) {
                 impl.request(method: .GET, uri: requestURI, body: nil, handler: IndexedResponseHandler(promise))
             } else {
                 promise.fail(ConsulError.error("Can not build Consul API request string"))
             }
             return promise.futureResult
+        }
+
+        /// Returns the services registered on a node, or `nil` for a node the catalog does not know.
+        /// - Returns: The `X-Consul-Index` header, to pass as `Poll.index` to block on the same query, and the node's services.
+        /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/catalog#list-services-for-node
+        public func services(
+            onNode node: String,
+            inDatacenter datacenter: String? = nil,
+            poll: Poll? = nil
+        ) -> EventLoopFuture<(Int, NodeServices?)> {
+            struct Reply: Decodable, Sendable {
+                let node: Node?
+                let services: [NodeServices.Service]?
+
+                enum CodingKeys: String, CodingKey {
+                    case node = "Node"
+                    case services = "Services"
+                }
+            }
+
+            let promise = impl.makePromise(of: (Int, Reply).self)
+            if let requestURI = Consul.requestURI("/v1/catalog/node-services/\(node)", datacenter, poll) {
+                impl.request(method: .GET, uri: requestURI, body: nil, handler: IndexedResponseHandler(promise))
+            } else {
+                promise.fail(ConsulError.error("Can not build Consul API request string"))
+            }
+            return promise.futureResult.map { index, reply in
+                (index, reply.node.map { NodeServices(node: $0, services: reply.services ?? []) })
+            }
         }
     }
 
@@ -650,19 +660,7 @@ public final class Consul: Sendable {
         /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/session#list-sessions
         ///
         public func list(inDatacenter datacenter: String? = nil) -> EventLoopFuture<[Session]> {
-            var components = URLComponents()
-            components.path = "/v1/session/list"
-
-            var queryItems = [URLQueryItem]()
-            if let datacenter, !datacenter.isEmpty {
-                queryItems.append(URLQueryItem(name: "dc", value: datacenter))
-            }
-
-            if !queryItems.isEmpty {
-                components.queryItems = queryItems
-            }
-
-            if let requestURI = components.string {
+            if let requestURI = Consul.requestURI("/v1/session/list", datacenter, nil) {
                 let promise = impl.makePromise(of: [Session].self)
                 impl.request(method: .PUT, uri: requestURI, body: nil, handler: ResponseHandler(promise))
                 return promise.futureResult
@@ -679,19 +677,7 @@ public final class Consul: Sendable {
         /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/session#renew-session
         ///
         public func renew(_ id: String, inDatacenter datacenter: String? = nil) -> EventLoopFuture<Session> {
-            var components = URLComponents()
-            components.path = "/v1/session/renew/\(id)"
-
-            var queryItems = [URLQueryItem]()
-            if let datacenter, !datacenter.isEmpty {
-                queryItems.append(URLQueryItem(name: "dc", value: datacenter))
-            }
-
-            if !queryItems.isEmpty {
-                components.queryItems = queryItems
-            }
-
-            if let requestURI = components.string {
+            if let requestURI = Consul.requestURI("/v1/session/renew/\(id)", datacenter, nil) {
                 let promise = impl.makePromise(of: [Session].self)
                 impl.request(method: .PUT, uri: requestURI, body: nil, handler: ResponseHandler(promise))
                 return promise.futureResult.map { $0[0] }
@@ -714,23 +700,8 @@ public final class Consul: Sendable {
         /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/peering#list-all-peerings
         ///
         public func list(poll: Poll? = nil) -> EventLoopFuture<(Int, [Peering])> {
-            var queryItems: [URLQueryItem] = []
-
-            if let poll {
-                queryItems.append(URLQueryItem(name: "index", value: "\(poll.index)"))
-                if let wait = poll.wait {
-                    queryItems.append(URLQueryItem(name: "wait", value: wait))
-                }
-            }
-
-            var components = URLComponents()
-            components.path = "/v1/peerings"
-            if !queryItems.isEmpty {
-                components.queryItems = queryItems
-            }
-
             let promise = impl.makePromise(of: (Int, [Peering]).self)
-            if let requestURI = components.string {
+            if let requestURI = Consul.requestURI("/v1/peerings", nil, poll) {
                 impl.request(method: .GET, uri: requestURI, body: nil, handler: IndexedResponseHandler(promise))
             } else {
                 promise.fail(ConsulError.error("Can not build Consul API request string"))
@@ -789,6 +760,12 @@ public final class Consul: Sendable {
         public let address: String
         public let datacenter: String
 
+        public init(name: String, address: String, datacenter: String) {
+            self.name = name
+            self.address = address
+            self.datacenter = datacenter
+        }
+
         public var description: String {
             name
         }
@@ -801,6 +778,7 @@ public final class Consul: Sendable {
 
     public let agent: AgentEndpoint
     public let catalog: CatalogEndpoint
+    public let health: HealthEndpoint
     public let kv: KeyValueEndpoint
     public let peering: PeeringEndpoint
     public let session: SessionEndpoint
@@ -943,7 +921,7 @@ public final class Consul: Sendable {
         }
     }
 
-    private struct IndexedResponseHandler<T: Decodable & Sendable>: ConsulResponseHandler, Sendable {
+    struct IndexedResponseHandler<T: Decodable & Sendable>: ConsulResponseHandler, Sendable {
         private let promise: EventLoopPromise<(Int, T)>
 
         init(_ promise: EventLoopPromise<(Int, T)>) {
@@ -992,6 +970,7 @@ public final class Consul: Sendable {
         impl = Impl(host, port, connectionKeepAlive, logLevel, eventLoopGroup)
         agent = AgentEndpoint(impl)
         catalog = CatalogEndpoint(impl)
+        health = HealthEndpoint(impl)
         kv = KeyValueEndpoint(impl)
         peering = PeeringEndpoint(impl)
         session = SessionEndpoint(impl)
