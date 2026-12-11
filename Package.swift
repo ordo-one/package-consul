@@ -6,8 +6,8 @@ import PackageDescription
 let package = Package(
     name: "package-consul",
     platforms: [
-        .macOS(.v13),
-        .iOS(.v16),
+        .macOS(.v15),
+        .iOS(.v18),
     ],
     products: [
         .library(
