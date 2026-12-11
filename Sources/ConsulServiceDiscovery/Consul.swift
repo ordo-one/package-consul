@@ -313,9 +313,10 @@ public final class Consul: Sendable {
         }
 
         /// Returns the services registered on a node, or `nil` for a node the catalog does not know.
+        /// - Returns: The `X-Consul-Index` header, to pass as `Poll.index` to block on the same query, and the node's services.
         /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/catalog#list-services-for-node
-        public func nodeServices(
-            node: String,
+        public func services(
+            onNode node: String,
             inDatacenter datacenter: String? = nil,
             poll: Poll? = nil
         ) -> EventLoopFuture<(Int, NodeServices?)> {

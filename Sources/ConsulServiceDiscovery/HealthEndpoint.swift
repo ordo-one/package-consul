@@ -6,6 +6,7 @@ public extension Consul {
         private let impl: Impl
 
         /// Returns the checks in `state`, or every check when `state` is `nil`.
+        /// - Returns: The `X-Consul-Index` header, to pass as `Poll.index` to block on the same query, and the checks.
         /// [apidoc]: https://developer.hashicorp.com/consul/api-docs/health#list-checks-in-state
         public func state(
             _ state: Status? = nil,

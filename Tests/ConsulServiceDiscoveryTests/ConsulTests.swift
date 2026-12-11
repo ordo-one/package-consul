@@ -82,27 +82,36 @@ final class ConsulTests: XCTestCase {
         let processInfo = ProcessInfo.processInfo
         let serviceID = "\(processInfo.hostName)-\(processInfo.processIdentifier)-\(serviceName)-\(#line)"
 
+        addTeardownBlock { XCTAssertNoThrow(try consul.syncShutdown()) }
+
         let check = Check(deregisterCriticalServiceAfter: "1m", name: "\(serviceName)-health-check", status: .passing, ttl: "30s")
         let service = Service(checks: [check], id: serviceID, meta: ["key": "value"], name: serviceName, port: 12_345)
         try consul.agent.registerService(service).wait()
+        addTeardownBlock { XCTAssertNoThrow(try consul.agent.deregisterServiceID(serviceID).wait()) }
         let portlessID = "\(serviceID)-portless"
         try consul.agent.registerService(Service(id: portlessID, name: "\(serviceName)-portless")).wait()
+        addTeardownBlock { XCTAssertNoThrow(try consul.agent.deregisterServiceID(portlessID).wait()) }
 
         let nodeName = try consul.agent.`self`().wait().config.nodeName
 
         do {
-            let (index, checks) = try consul.health.state().wait()
+            let (_, checks) = try consul.health.state().wait()
             let check = checks.first { $0.serviceID == serviceID }
-            XCTAssertEqual(check?.status, .passing)
+            XCTAssertEqual(check?.status, Status.passing.rawValue)
             XCTAssertEqual(check?.node, nodeName)
             XCTAssertEqual(check?.serviceName, serviceName)
 
-            let (_, critical) = try consul.health.state(.critical, poll: Consul.Poll(index: index, wait: "1s")).wait()
+            let (index, critical) = try consul.health.state(.critical).wait()
             XCTAssertFalse(critical.contains { $0.serviceID == serviceID })
+
+            // Parallel tests may change critical checks and end the wait early, hence either condition.
+            let start = Date()
+            let (newIndex, _) = try consul.health.state(.critical, poll: Consul.Poll(index: index, wait: "1s")).wait()
+            XCTAssertTrue(newIndex != index || Date().timeIntervalSince(start) > 0.5)
         }
 
         do {
-            let (_, nodeServices) = try consul.catalog.nodeServices(node: nodeName).wait()
+            let (_, nodeServices) = try consul.catalog.services(onNode: nodeName).wait()
             XCTAssertEqual(nodeServices?.node.name, nodeName)
             let registered = nodeServices?.services.first { $0.id == serviceID }
             XCTAssertEqual(registered?.name, serviceName)
@@ -114,13 +123,16 @@ final class ConsulTests: XCTestCase {
         }
 
         do {
-            let (_, nodeServices) = try consul.catalog.nodeServices(node: "no-such-node-\(#line)").wait()
+            let (_, nodeServices) = try consul.catalog.services(onNode: "no-such-node-\(#line)").wait()
             XCTAssertNil(nodeServices)
         }
+    }
 
-        try consul.agent.deregisterServiceID(serviceID).wait()
-        try consul.agent.deregisterServiceID(portlessID).wait()
-        try consul.syncShutdown()
+    func testHealthCheckDecodesCustomStatus() throws {
+        let json = Data(#"{"Node": "n1", "CheckID": "c1", "Name": "c", "Status": "maintenance", "ServiceID": "", "ServiceName": ""}"#.utf8)
+        let check = try JSONDecoder().decode(HealthCheck.self, from: json)
+        XCTAssertEqual(check.status, "maintenance")
+        XCTAssertNil(Status(rawValue: check.status))
     }
 
     func testHealthCheckError() async throws {

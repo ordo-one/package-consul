@@ -210,11 +210,12 @@ public struct HealthCheck: Hashable, Codable, Sendable {
     public let node: String
     public let checkID: String
     public let name: String
-    public let status: Status
+    /// Consul's raw status: catalog registration accepts any string, so `Status(rawValue:)` can be nil.
+    public let status: String
     public let serviceID: String
     public let serviceName: String
 
-    public init(node: String, checkID: String = "", name: String = "", status: Status, serviceID: String = "", serviceName: String = "") {
+    public init(node: String, checkID: String = "", name: String = "", status: String, serviceID: String = "", serviceName: String = "") {
         self.node = node
         self.checkID = checkID
         self.name = name
