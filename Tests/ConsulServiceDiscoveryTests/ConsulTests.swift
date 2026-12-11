@@ -105,9 +105,9 @@ final class ConsulTests: XCTestCase {
             XCTAssertFalse(critical.contains { $0.serviceID == serviceID })
 
             // Parallel tests may change critical checks and end the wait early, hence either condition.
-            let start = Date()
+            let start = ContinuousClock.now
             let (newIndex, _) = try consul.health.state(.critical, poll: Consul.Poll(index: index, wait: "1s")).wait()
-            XCTAssertTrue(newIndex != index || Date().timeIntervalSince(start) > 0.5)
+            XCTAssertTrue(newIndex != index || ContinuousClock.now - start > .milliseconds(500))
         }
 
         do {

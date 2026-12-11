@@ -29,24 +29,3 @@ extension Consul.HealthEndpoint {
         self.impl = impl
     }
 }
-
-extension Consul {
-    static func requestURI(_ path: String, _ datacenter: String?, _ poll: Poll?) -> String? {
-        var queryItems: [URLQueryItem] = []
-        if let datacenter, !datacenter.isEmpty {
-            queryItems.append(URLQueryItem(name: "dc", value: datacenter))
-        }
-        if let poll {
-            queryItems.append(URLQueryItem(name: "index", value: "\(poll.index)"))
-            if let wait = poll.wait {
-                queryItems.append(URLQueryItem(name: "wait", value: wait))
-            }
-        }
-        var components = URLComponents()
-        components.path = path
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
-        }
-        return components.string
-    }
-}
