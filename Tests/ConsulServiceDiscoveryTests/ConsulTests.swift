@@ -309,31 +309,18 @@ final class ConsulTests: XCTestCase {
 }
 
 final class ConsulTLSSelectionTests: XCTestCase {
-    func testTLSOnlyForNonLoopbackHosts() throws {
+    func testPlainHTTPUnlessEnvAddressIsHTTPS() throws {
         let envOverrides = Consul.urlFromEnv.map { $0.isHTTPS || ($0.port ?? Consul.defaultHTTPPort) != Consul.defaultHTTPPort } ?? false
         try XCTSkipIf(envOverrides || Consul.environment["CONSUL_TLS_SERVER_NAME"] != nil,
                       "CONSUL_HTTP_ADDR or CONSUL_TLS_SERVER_NAME overrides the defaults under test")
-        for host in ["localhost", "127.0.0.1", "127.1.2.3", "::1"] {
+        for host in ["localhost", "127.0.0.1", "192.168.1.1", "consul.example.com"] {
             let consul = Consul(host: host)
             XCTAssertFalse(consul.usesTLS, host)
             XCTAssertEqual(consul.serverPort, 8_500, host)
             try consul.syncShutdown()
         }
-        XCTAssertTrue(Consul.isLoopback("[::1]"))
-        XCTAssertFalse(Consul.isLoopback("127.consul.example.com"))
-        XCTAssertTrue(Consul.isLoopback("LocalHost"))
-        XCTAssertNil(Consul.makeTLS(for: "[2001:db8::1]")?.serverName)
-
-        let ip = Consul(host: "192.168.1.1")
-        XCTAssertTrue(ip.usesTLS)
-        XCTAssertEqual(ip.serverPort, 8_501)
-        XCTAssertNil(ip.impl.tls?.serverName)
-        try ip.syncShutdown()
-
-        let named = Consul(host: "consul.example.com", port: 9_000)
-        XCTAssertTrue(named.usesTLS)
-        XCTAssertEqual(named.serverPort, 9_000)
-        XCTAssertEqual(named.impl.tls?.serverName, "consul.example.com")
-        try named.syncShutdown()
+        XCTAssertNil(Consul.makeTLS(for: "192.168.1.1").serverName)
+        XCTAssertNil(Consul.makeTLS(for: "[2001:db8::1]").serverName)
+        XCTAssertEqual(Consul.makeTLS(for: "consul.example.com").serverName, "consul.example.com")
     }
 }

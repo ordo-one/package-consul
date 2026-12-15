@@ -102,8 +102,7 @@ public final class Consul: Sendable {
             return nil
         }
 
-        // Scheme-relative when none is given, so `scheme` is nil unless written explicitly.
-        let urlString = consulHTTPAddress.contains("://") ? consulHTTPAddress : "//\(consulHTTPAddress)"
+        let urlString = consulHTTPAddress.contains("://") ? consulHTTPAddress : "http://\(consulHTTPAddress)"
 
         return URL(string: urlString)
     }
@@ -128,21 +127,15 @@ public final class Consul: Sendable {
     static let defaultHTTPPort = 8_500
     static let defaultHTTPSPort = 8_501
 
-    // An explicit `CONSUL_HTTP_ADDR` scheme decides for its own host, as in the consul CLI.
+    // TLS only when `CONSUL_HTTP_ADDR` names this host with an `https` scheme.
     static func usesTLS(for host: String) -> Bool {
-        guard let url = envURL(matching: host), url.scheme != nil else { return !isLoopback(host) }
-        return url.isHTTPS
+        envURL(matching: host)?.isHTTPS == true
     }
 
     private static func envURL(matching host: String) -> URL? {
         // Compares IP literals in normalized form: Foundation drops IPv6 brackets.
         let key = { (host: String) in ipAddress(host) ?? host.lowercased() }
         return urlFromEnv.flatMap { $0.host.map(key) == key(host) ? $0 : nil }
-    }
-
-    static func isLoopback(_ host: String) -> Bool {
-        guard let ip = ipAddress(host) else { return host.lowercased() == "localhost" }
-        return ip.hasPrefix("127.") || ip == "::1"
     }
 
     // Normalized IP literal, or nil for a DNS name; accepts bracketed IPv6.
@@ -156,8 +149,7 @@ public final class Consul: Sendable {
     }
 
     // Env names follow the consul CLI.
-    static func makeTLS(for host: String) -> TLS? {
-        guard usesTLS(for: host) else { return nil }
+    static func makeTLS(for host: String) -> TLS {
         let env = environment
 
         let context = Result<NIOSSLContext, any Error> {
@@ -1057,7 +1049,7 @@ public final class Consul: Sendable {
         // The only way to workaround that issue now is to use an event loop group
         // with only one event loop.
         let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        impl = Impl(host, port, connectionKeepAlive, Self.makeTLS(for: host), logLevel, eventLoopGroup)
+        impl = Impl(host, port, connectionKeepAlive, Self.usesTLS(for: host) ? Self.makeTLS(for: host) : nil, logLevel, eventLoopGroup)
         agent = AgentEndpoint(impl)
         catalog = CatalogEndpoint(impl)
         health = HealthEndpoint(impl)
