@@ -265,11 +265,15 @@ final class ConsulTests: XCTestCase {
 
         (host, port) = try Consul.parseAddress("localhost")
         XCTAssertEqual(host, "localhost")
-        XCTAssertEqual(port, Consul.defaultPort)
+        XCTAssertEqual(port, Consul.defaultPort(for: "localhost"))
 
         (host, port) = try Consul.parseAddress("localhost:12345")
         XCTAssertEqual(host, "localhost")
         XCTAssertEqual(port, 12_345)
+
+        (host, port) = try Consul.parseAddress("192.168.1.1")
+        XCTAssertEqual(host, "192.168.1.1")
+        XCTAssertEqual(port, Consul.defaultPort(for: "192.168.1.1"))
 
         XCTAssertThrowsError(try Consul.parseAddress(":8500")) { error in
             guard let error = error as? ConsulError, case .emptyHost = error else {
@@ -301,5 +305,35 @@ final class ConsulTests: XCTestCase {
             }
             XCTAssertEqual(value, "999999")
         }
+    }
+}
+
+final class ConsulTLSSelectionTests: XCTestCase {
+    func testTLSOnlyForNonLoopbackHosts() throws {
+        let envOverrides = Consul.urlFromEnv.map { $0.isHTTPS || ($0.port ?? Consul.defaultHTTPPort) != Consul.defaultHTTPPort } ?? false
+        try XCTSkipIf(envOverrides || Consul.environment["CONSUL_TLS_SERVER_NAME"] != nil,
+                      "CONSUL_HTTP_ADDR or CONSUL_TLS_SERVER_NAME overrides the defaults under test")
+        for host in ["localhost", "127.0.0.1", "127.1.2.3", "::1"] {
+            let consul = Consul(host: host)
+            XCTAssertFalse(consul.usesTLS, host)
+            XCTAssertEqual(consul.serverPort, 8_500, host)
+            try consul.syncShutdown()
+        }
+        XCTAssertTrue(Consul.isLoopback("[::1]"))
+        XCTAssertFalse(Consul.isLoopback("127.consul.example.com"))
+        XCTAssertTrue(Consul.isLoopback("LocalHost"))
+        XCTAssertNil(Consul.makeTLS(for: "[2001:db8::1]")?.serverName)
+
+        let ip = Consul(host: "192.168.1.1")
+        XCTAssertTrue(ip.usesTLS)
+        XCTAssertEqual(ip.serverPort, 8_501)
+        XCTAssertNil(ip.impl.tls?.serverName)
+        try ip.syncShutdown()
+
+        let named = Consul(host: "consul.example.com", port: 9_000)
+        XCTAssertTrue(named.usesTLS)
+        XCTAssertEqual(named.serverPort, 9_000)
+        XCTAssertEqual(named.impl.tls?.serverName, "consul.example.com")
+        try named.syncShutdown()
     }
 }

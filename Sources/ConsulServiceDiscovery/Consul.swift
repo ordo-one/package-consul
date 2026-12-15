@@ -4,6 +4,7 @@ import NIOCore
 import NIOFoundationCompat
 import NIOHTTP1
 import NIOPosix
+import NIOSSL
 import Synchronization
 
 #if canImport(Darwin)
@@ -53,6 +54,11 @@ protocol ConsulResponseHandler: Sendable {
     func fail(_ error: Error)
 }
 
+extension URL {
+    // URL schemes are case-insensitive; Foundation keeps the case as written.
+    var isHTTPS: Bool { scheme?.lowercased() == "https" }
+}
+
 fileprivate extension NIOBSDSocket.Option {
     static var tcp_keepidle: NIOBSDSocket.Option {
 #if canImport(Darwin)
@@ -86,8 +92,13 @@ fileprivate extension ClientBootstrap {
 public final class Consul: Sendable {
     static let reconnectInterval: TimeAmount = .seconds(5)
 
-    private static var urlFromEnv: URL? {
-        guard let consulHTTPAddress = ProcessInfo.processInfo.environment["CONSUL_HTTP_ADDR"] else {
+    // The consul CLI treats an empty variable as unset.
+    static var environment: [String: String] {
+        ProcessInfo.processInfo.environment.filter { !$0.value.isEmpty }
+    }
+
+    static var urlFromEnv: URL? {
+        guard let consulHTTPAddress = environment["CONSUL_HTTP_ADDR"] else {
             return nil
         }
 
@@ -102,8 +113,70 @@ public final class Consul: Sendable {
     }
 
     public static var defaultPort: Int {
-        let defaultPort = 8_500
-        return Self.urlFromEnv?.port ?? defaultPort
+        defaultPort(for: defaultHost)
+    }
+
+    static func defaultPort(for host: String) -> Int {
+        if let envPort = envURL(matching: host)?.port {
+            return envPort
+        }
+        return usesTLS(for: host) ? defaultHTTPSPort : defaultHTTPPort
+    }
+
+    // Consul agent `ports.http` and `ports.https` defaults.
+    static let defaultHTTPPort = 8_500
+    static let defaultHTTPSPort = 8_501
+
+    static func usesTLS(for host: String) -> Bool {
+        !isLoopback(host) || envURL(matching: host)?.isHTTPS == true
+    }
+
+    private static func envURL(matching host: String) -> URL? {
+        // Compares IP literals in normalized form: Foundation drops IPv6 brackets.
+        let key = { (host: String) in ipAddress(host) ?? host.lowercased() }
+        return urlFromEnv.flatMap { $0.host.map(key) == key(host) ? $0 : nil }
+    }
+
+    static func isLoopback(_ host: String) -> Bool {
+        guard let ip = ipAddress(host) else { return host.lowercased() == "localhost" }
+        return ip.hasPrefix("127.") || ip == "::1"
+    }
+
+    // Normalized IP literal, or nil for a DNS name; accepts bracketed IPv6.
+    private static func ipAddress(_ host: String) -> String? {
+        try? SocketAddress(ipAddress: host.trimmingCharacters(in: ["[", "]"]), port: 0).ipAddress
+    }
+
+    struct TLS: Sendable {
+        let context: Result<NIOSSLContext, any Error>
+        let serverName: String?
+    }
+
+    // Env names follow the consul CLI.
+    static func makeTLS(for host: String) -> TLS? {
+        guard usesTLS(for: host) else { return nil }
+        let env = environment
+
+        let context = Result<NIOSSLContext, any Error> {
+            var config = TLSConfiguration.makeClientConfiguration()
+            // NIOSSL defaults to TLS 1.0; Consul's own floor is 1.2.
+            config.minimumTLSVersion = .tlsv12
+            if let caFile = env["CONSUL_CACERT"] {
+                config.trustRoots = .file(caFile)
+            }
+            switch (env["CONSUL_CLIENT_CERT"], env["CONSUL_CLIENT_KEY"]) {
+            case let (certFile?, keyFile?):
+                config.certificateChain = try NIOSSLCertificate.fromPEMFile(certFile).map { .certificate($0) }
+                config.privateKey = .privateKey(try NIOSSLPrivateKey(file: keyFile, format: .pem))
+            case (nil, nil):
+                break
+            default:
+                throw ConsulError.error("CONSUL_CLIENT_CERT and CONSUL_CLIENT_KEY must be set together")
+            }
+            return try NIOSSLContext(configuration: config)
+        }
+        // SNI rejects IP literals; NIOSSL then matches the cert's IP SAN against the peer address.
+        return TLS(context: context, serverName: env["CONSUL_TLS_SERVER_NAME"] ?? (ipAddress(host) == nil ? host : nil))
     }
 
     // We simulate a continuous subscription with a sequence of HTTP blocking queries.
@@ -775,6 +848,8 @@ public final class Consul: Sendable {
 
     public var serverHost: String { impl.serverHost }
     public var serverPort: Int { impl.serverPort }
+    /// Whether requests go over TLS: true for non-loopback hosts or an `https` `CONSUL_HTTP_ADDR`.
+    public var usesTLS: Bool { impl.tls != nil }
 
     public let agent: AgentEndpoint
     public let catalog: CatalogEndpoint
@@ -788,6 +863,7 @@ public final class Consul: Sendable {
         let serverHost: String
         let serverPort: Int
         let connectionKeepAlive: ConnectionKeepAlive?
+        let tls: TLS?
         let eventLoopGroup: EventLoopGroup
         let logger: Logger
         private let pendingConnects = Mutex(PendingConnects())
@@ -802,12 +878,14 @@ public final class Consul: Sendable {
             _ serverHost: String,
             _ serverPort: Int,
             _ connectionKeepAlive: ConnectionKeepAlive?,
+            _ tls: TLS?,
             _ logLevel: Logger.Level,
             _ eventLoopGroup: EventLoopGroup
         ) {
             self.serverHost = serverHost
             self.serverPort = serverPort
             self.connectionKeepAlive = connectionKeepAlive
+            self.tls = tls
             self.eventLoopGroup = eventLoopGroup
             var logger = Logger(label: "consul")
             logger.logLevel = logLevel
@@ -832,14 +910,23 @@ public final class Consul: Sendable {
             ClientBootstrap(group: eventLoopGroup)
                 .connectionKeepAlive(connectionKeepAlive)
                 .channelInitializer { channel in
-                    channel.pipeline.addHTTPClientHandlers(position: .first, leftOverBytesStrategy: .fireError).flatMap {
-                        channel.pipeline.addHandler(HTTPHandler(self.serverHost,
-                                                                self.serverPort,
-                                                                requestMethod: requestMethod,
-                                                                requestURI: requestURI,
-                                                                requestBody: requestBody,
-                                                                handler: handler,
-                                                                self.logger))
+                    do {
+                        let pipeline = channel.pipeline.syncOperations
+                        if let tls = self.tls {
+                            try pipeline.addHandler(NIOSSLClientHandler(context: tls.context.get(),
+                                                                        serverHostname: tls.serverName))
+                        }
+                        try pipeline.addHTTPClientHandlers(leftOverBytesStrategy: .fireError)
+                        try pipeline.addHandler(HTTPHandler(self.serverHost,
+                                                            self.serverPort,
+                                                            requestMethod: requestMethod,
+                                                            requestURI: requestURI,
+                                                            requestBody: requestBody,
+                                                            handler: handler,
+                                                            self.logger))
+                        return channel.eventLoop.makeSucceededVoidFuture()
+                    } catch {
+                        return channel.eventLoop.makeFailedFuture(error)
                     }
                 }
                 .connect(host: serverHost, port: serverPort)
@@ -847,7 +934,7 @@ public final class Consul: Sendable {
                     if case let .failure(error) = result {
                         let message = """
                             Failed to connect to consul API @ \
-                            \(self.serverHost):\(self.serverPort): \(error.localizedDescription)
+                            \(self.serverHost):\(self.serverPort): \(error)
                             """
                         handler.fail(ConsulError.failedToConnect(message))
                     }
@@ -967,7 +1054,7 @@ public final class Consul: Sendable {
         // The only way to workaround that issue now is to use an event loop group
         // with only one event loop.
         let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        impl = Impl(host, port, connectionKeepAlive, logLevel, eventLoopGroup)
+        impl = Impl(host, port, connectionKeepAlive, Self.makeTLS(for: host), logLevel, eventLoopGroup)
         agent = AgentEndpoint(impl)
         catalog = CatalogEndpoint(impl)
         health = HealthEndpoint(impl)
@@ -983,9 +1070,10 @@ public final class Consul: Sendable {
         connectionKeepAlive: ConnectionKeepAlive? = defaultKeepAlive,
         logLevel: Logger.Level = .info
     ) {
+        let host = host ?? Self.defaultHost
         self.init(
-            host: host ?? Self.defaultHost,
-            port: port ?? Self.defaultPort,
+            host: host,
+            port: port ?? Self.defaultPort(for: host),
             connectionKeepAlive: connectionKeepAlive,
             logLevel: logLevel
         )
@@ -994,7 +1082,7 @@ public final class Consul: Sendable {
     static func parseAddress(_ address: String?) throws -> (host: String, port: Int) {
         if let address, !address.isEmpty {
             guard let colon = address.lastIndex(of: ":") else {
-                return (address, Self.defaultPort)
+                return (address, Self.defaultPort(for: address))
             }
 
             let host = String(address[..<colon])
