@@ -117,19 +117,17 @@ public final class Consul: Sendable {
     }
 
     static func defaultPort(for host: String) -> Int {
-        if let envPort = envURL(matching: host)?.port {
-            return envPort
-        }
-        return usesTLS(for: host) ? defaultHTTPSPort : defaultHTTPPort
+        guard let url = envURL(matching: host) else { return defaultHTTPPort }
+        return url.port ?? (url.isHTTPS ? defaultHTTPSPort : defaultHTTPPort)
     }
 
     // Consul agent `ports.http` and `ports.https` defaults.
     static let defaultHTTPPort = 8_500
     static let defaultHTTPSPort = 8_501
 
-    // TLS only when `CONSUL_HTTP_ADDR` names this host with an `https` scheme.
-    static func usesTLS(for host: String) -> Bool {
-        envURL(matching: host)?.isHTTPS == true
+    // TLS only for the host and port an `https` `CONSUL_HTTP_ADDR` names.
+    static func usesTLS(for host: String, port: Int) -> Bool {
+        envURL(matching: host)?.isHTTPS == true && port == defaultPort(for: host)
     }
 
     private static func envURL(matching host: String) -> URL? {
@@ -171,7 +169,8 @@ public final class Consul: Sendable {
             return try NIOSSLContext(configuration: config)
         }
         // SNI rejects IP literals; NIOSSL then matches the cert's IP SAN against the peer address.
-        return TLS(context: context, serverName: env["CONSUL_TLS_SERVER_NAME"] ?? (ipAddress(host) == nil ? host : nil))
+        let name = env["CONSUL_TLS_SERVER_NAME"] ?? host
+        return TLS(context: context, serverName: ipAddress(name) == nil ? name : nil)
     }
 
     // We simulate a continuous subscription with a sequence of HTTP blocking queries.
@@ -843,7 +842,7 @@ public final class Consul: Sendable {
 
     public var serverHost: String { impl.serverHost }
     public var serverPort: Int { impl.serverPort }
-    /// Whether requests go over TLS: true for non-loopback hosts or an `https` `CONSUL_HTTP_ADDR`.
+    /// Whether requests go over TLS: only when `CONSUL_HTTP_ADDR` is `https` for this host and port.
     public var usesTLS: Bool { impl.tls != nil }
 
     public let agent: AgentEndpoint
@@ -1049,7 +1048,7 @@ public final class Consul: Sendable {
         // The only way to workaround that issue now is to use an event loop group
         // with only one event loop.
         let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        impl = Impl(host, port, connectionKeepAlive, Self.usesTLS(for: host) ? Self.makeTLS(for: host) : nil, logLevel, eventLoopGroup)
+        impl = Impl(host, port, connectionKeepAlive, Self.usesTLS(for: host, port: port) ? Self.makeTLS(for: host) : nil, logLevel, eventLoopGroup)
         agent = AgentEndpoint(impl)
         catalog = CatalogEndpoint(impl)
         health = HealthEndpoint(impl)

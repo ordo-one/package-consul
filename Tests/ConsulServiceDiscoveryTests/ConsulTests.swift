@@ -309,6 +309,14 @@ final class ConsulTests: XCTestCase {
 }
 
 final class ConsulTLSSelectionTests: XCTestCase {
+    private func setEnvForTest(_ name: String, _ value: String) {
+        let saved = ProcessInfo.processInfo.environment[name]
+        setenv(name, value, 1)
+        addTeardownBlock {
+            if let saved { setenv(name, saved, 1) } else { unsetenv(name) }
+        }
+    }
+
     func testPlainHTTPUnlessEnvAddressIsHTTPS() throws {
         let envOverrides = Consul.urlFromEnv.map { $0.isHTTPS || ($0.port ?? Consul.defaultHTTPPort) != Consul.defaultHTTPPort } ?? false
         try XCTSkipIf(envOverrides || Consul.environment["CONSUL_TLS_SERVER_NAME"] != nil,
@@ -322,5 +330,17 @@ final class ConsulTLSSelectionTests: XCTestCase {
         XCTAssertNil(Consul.makeTLS(for: "192.168.1.1").serverName)
         XCTAssertNil(Consul.makeTLS(for: "[2001:db8::1]").serverName)
         XCTAssertEqual(Consul.makeTLS(for: "consul.example.com").serverName, "consul.example.com")
+    }
+
+    func testTLSForHostAndPortOfHTTPSEnvAddress() throws {
+        setEnvForTest("CONSUL_HTTP_ADDR", "https://consul.example.com")
+        for (host, port, tls) in [("consul.example.com", nil, true), ("consul.example.com", 8_500, false),
+                                  ("192.168.1.1", nil, false)] as [(String, Int?, Bool)] {
+            let consul = Consul(host: host, port: port)
+            XCTAssertEqual(consul.usesTLS, tls, "\(host):\(port.map(String.init) ?? "-")")
+            try consul.syncShutdown()
+        }
+        setEnvForTest("CONSUL_TLS_SERVER_NAME", "10.0.0.1")
+        XCTAssertNil(Consul.makeTLS(for: "consul.example.com").serverName)
     }
 }
