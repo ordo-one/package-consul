@@ -102,7 +102,8 @@ public final class Consul: Sendable {
             return nil
         }
 
-        let urlString = consulHTTPAddress.contains("://") ? consulHTTPAddress : "http://\(consulHTTPAddress)"
+        // Scheme-relative when none is given, so `scheme` is nil unless written explicitly.
+        let urlString = consulHTTPAddress.contains("://") ? consulHTTPAddress : "//\(consulHTTPAddress)"
 
         return URL(string: urlString)
     }
@@ -127,8 +128,10 @@ public final class Consul: Sendable {
     static let defaultHTTPPort = 8_500
     static let defaultHTTPSPort = 8_501
 
+    // An explicit `CONSUL_HTTP_ADDR` scheme decides for its own host, as in the consul CLI.
     static func usesTLS(for host: String) -> Bool {
-        !isLoopback(host) || envURL(matching: host)?.isHTTPS == true
+        guard let url = envURL(matching: host), url.scheme != nil else { return !isLoopback(host) }
+        return url.isHTTPS
     }
 
     private static func envURL(matching host: String) -> URL? {
