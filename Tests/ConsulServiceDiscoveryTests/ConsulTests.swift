@@ -265,11 +265,15 @@ final class ConsulTests: XCTestCase {
 
         (host, port) = try Consul.parseAddress("localhost")
         XCTAssertEqual(host, "localhost")
-        XCTAssertEqual(port, Consul.defaultPort)
+        XCTAssertEqual(port, Consul.defaultPort(for: "localhost"))
 
         (host, port) = try Consul.parseAddress("localhost:12345")
         XCTAssertEqual(host, "localhost")
         XCTAssertEqual(port, 12_345)
+
+        (host, port) = try Consul.parseAddress("192.168.1.1")
+        XCTAssertEqual(host, "192.168.1.1")
+        XCTAssertEqual(port, Consul.defaultPort(for: "192.168.1.1"))
 
         XCTAssertThrowsError(try Consul.parseAddress(":8500")) { error in
             guard let error = error as? ConsulError, case .emptyHost = error else {
